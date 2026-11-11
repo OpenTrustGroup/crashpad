@@ -70,10 +70,11 @@ def _BinaryDirTargetOS(binary_dir):
 
   if gn_path:
     # Look for a GN “target_os”.
-    popen = subprocess.Popen(
-        [gn_path, 'args', binary_dir, '--list=target_os', '--short'],
-        shell=IS_WINDOWS_HOST, stdout=subprocess.PIPE, stderr=open(os.devnull),
-        cwd=CRASHPAD_DIR)
+    popen = subprocess.Popen([gn_path, '--root=' + CRASHPAD_DIR,
+                              'args', binary_dir,
+                              '--list=target_os', '--short'],
+                              shell=IS_WINDOWS_HOST,
+                              stdout=subprocess.PIPE, stderr=open(os.devnull))
     value = popen.communicate()[0]
     if popen.returncode == 0:
       match = re.match('target_os = "(.*)"$', value.decode('utf-8'))
@@ -86,7 +87,7 @@ def _BinaryDirTargetOS(binary_dir):
   if os.path.exists(build_ninja_path):
     with open(build_ninja_path) as build_ninja_file:
       build_ninja_content = build_ninja_file.read()
-      match = re.search('^ar = .+-linux-android(eabi)?-ar$',
+      match = re.search('-linux-android(eabi)?-ar$',
                         build_ninja_content,
                         re.MULTILINE)
       if match:
@@ -236,7 +237,7 @@ def _RunOnAndroidTarget(binary_dir, test, android_device, extra_command_line):
     # determined automatically in a GN build, following the example used for
     # Fuchsia. Since nothing like that exists for GYP, hard-code it for
     # supported tests.
-    test_build_artifacts = [test]
+    test_build_artifacts = [test, 'crashpad_handler']
     test_data = ['test/test_paths_test_data_root.txt']
 
     if test == 'crashpad_test_test':
@@ -310,13 +311,18 @@ def _GetFuchsiaSDKRoot():
 
 def _GenerateFuchsiaRuntimeDepsFiles(binary_dir, tests):
   """Ensures a <binary_dir>/<test>.runtime_deps file exists for each test."""
-  targets_file = os.path.abspath(os.path.join(binary_dir, 'targets.txt'))
+  targets_file = os.path.join(binary_dir, 'targets.txt')
   with open(targets_file, 'wb') as f:
     f.write('//:' + '\n//:'.join(tests) + '\n')
   gn_path = _FindGNFromBinaryDir(binary_dir)
   subprocess.check_call(
-      [gn_path, 'gen', binary_dir, '--runtime-deps-list-file=' + targets_file],
-      cwd=CRASHPAD_DIR)
+      [gn_path,  '--root=' + CRASHPAD_DIR, 'gen', binary_dir,
+       '--runtime-deps-list-file=' + targets_file])
+
+  # Run again so that --runtime-deps-list-file isn't in the regen rule. See
+  # https://crbug.com/814816.
+  subprocess.check_call(
+      [gn_path,  '--root=' + CRASHPAD_DIR, 'gen', binary_dir])
 
 
 def _HandleOutputFromFuchsiaLogListener(process, done_message):
@@ -373,23 +379,32 @@ def _RunOnFuchsiaTarget(binary_dir, test, device_name, extra_command_line):
     staging_root = test_root + '/pkg'
 
     # Make a staging directory tree on the target.
-    directories_to_create = [tmp_root, '%s/bin' % staging_root,
+    directories_to_create = [tmp_root,
+                             '%s/bin' % staging_root,
                              '%s/assets' % staging_root]
     netruncmd(['mkdir', '-p'] + directories_to_create)
 
     def netcp(local_path):
       """Uses `netcp` to copy a file or directory to the device. Files located
-      inside the build dir are stored to /pkg/bin, or /pkg/lib (if .so),
-      otherwise to /pkg/assets.
+      inside the build dir are stored to /pkg/bin, otherwise to /pkg/assets.
+      .so files are stored somewhere completely different, into /boot/lib (!).
+      This is because the loader service does not yet correctly handle the
+      namespace in which the caller is being run, and so can only load .so files
+      from a couple hardcoded locations, the only writable one of which is
+      /boot/lib, so we copy all .so files there. This bug is filed upstream as
+      ZX-1619.
       """
       in_binary_dir = local_path.startswith(binary_dir + '/')
       if in_binary_dir:
-        is_so = local_path.endswith('.so')
-        target_path = os.path.join(staging_root,
-                                   'lib' if is_so else 'bin',
-                                   local_path[len(binary_dir)+1:])
+        if local_path.endswith('.so'):
+          target_path = os.path.join(
+              '/boot/lib', local_path[len(binary_dir)+1:])
+        else:
+          target_path = os.path.join(
+              staging_root, 'bin', local_path[len(binary_dir)+1:])
       else:
-        target_path = os.path.join(staging_root, 'assets', local_path)
+        relative_path = os.path.relpath(local_path, CRASHPAD_DIR)
+        target_path = os.path.join(staging_root, 'assets', relative_path)
       netcp_path = os.path.join(sdk_root, 'tools', 'netcp')
       subprocess.check_call([netcp_path, local_path,
                              device_name + ':' + target_path],
@@ -407,7 +422,8 @@ def _RunOnFuchsiaTarget(binary_dir, test, device_name, extra_command_line):
 
     done_message = 'TERMINATED: ' + unique_id
     namespace_command = [
-        'namespace', '/pkg=' + staging_root, '/tmp=' + tmp_root, '--',
+        'namespace', '/pkg=' + staging_root, '/tmp=' + tmp_root, '/svc=/svc',
+        '--replace-child-argv0=/pkg/bin/' + test, '--',
         staging_root + '/bin/' + test] + extra_command_line
     netruncmd(namespace_command, ['echo', done_message])
 

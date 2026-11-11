@@ -21,11 +21,13 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include "base/bit_cast.h"
 #include "base/macros.h"
+#include "base/stl_util.h"
 #include "base/strings/stringprintf.h"
 #include "gtest/gtest.h"
 #include "snapshot/cpu_architecture.h"
-#include "snapshot/linux/process_reader.h"
+#include "snapshot/linux/process_reader_linux.h"
 #include "snapshot/linux/signal_context.h"
 #include "sys/syscall.h"
 #include "test/errors.h"
@@ -53,6 +55,7 @@ using NativeCPUContext = FxsaveUContext;
 
 void InitializeContext(NativeCPUContext* context) {
   context->ucontext.uc_mcontext.gregs[REG_EAX] = 0xabcd1234;
+  context->ucontext.uc_mcontext.fpregs = &context->ucontext.__fpregs_mem;
   // glibc and bionic use an unsigned long for status, but the kernel treats
   // status as two uint16_t, with the upper 16 bits called "magic" which, if set
   // to X86_FXSR_MAGIC, indicate that an fxsave follows.
@@ -77,6 +80,7 @@ using NativeCPUContext = ucontext_t;
 
 void InitializeContext(NativeCPUContext* context) {
   context->uc_mcontext.gregs[REG_RAX] = 0xabcd1234abcd1234;
+  context->uc_mcontext.fpregs = &context->__fpregs_mem;
   memset(&context->__fpregs_mem, 44, sizeof(context->__fpregs_mem));
 }
 
@@ -167,7 +171,7 @@ void InitializeContext(NativeCPUContext* context) {
   test_context->vfp.head.magic = VFP_MAGIC;
   test_context->vfp.head.size = sizeof(test_context->vfp);
   memset(&test_context->vfp.context, 'v', sizeof(test_context->vfp.context));
-  for (size_t reg = 0; reg < arraysize(test_context->vfp.context.vfp.fpregs);
+  for (size_t reg = 0; reg < base::size(test_context->vfp.context.vfp.fpregs);
        ++reg) {
     test_context->vfp.context.vfp.fpregs[reg] = reg;
   }
@@ -215,7 +219,7 @@ struct TestCoprocessorContext {
 void InitializeContext(NativeCPUContext* context) {
   memset(context, 'x', sizeof(*context));
 
-  for (size_t index = 0; index < arraysize(context->uc_mcontext.regs);
+  for (size_t index = 0; index < base::size(context->uc_mcontext.regs);
        ++index) {
     context->uc_mcontext.regs[index] = index;
   }
@@ -234,7 +238,7 @@ void InitializeContext(NativeCPUContext* context) {
   test_context->fpsimd.head.size = sizeof(test_context->fpsimd);
   test_context->fpsimd.fpsr = 1;
   test_context->fpsimd.fpcr = 2;
-  for (size_t reg = 0; reg < arraysize(test_context->fpsimd.vregs); ++reg) {
+  for (size_t reg = 0; reg < base::size(test_context->fpsimd.vregs); ++reg) {
     test_context->fpsimd.vregs[reg] = reg;
   }
 
@@ -251,7 +255,7 @@ void ExpectContext(const CPUContext& actual, const NativeCPUContext& expected) {
             0);
   EXPECT_EQ(actual.arm64->sp, expected.uc_mcontext.sp);
   EXPECT_EQ(actual.arm64->pc, expected.uc_mcontext.pc);
-  EXPECT_EQ(actual.arm64->pstate, expected.uc_mcontext.pstate);
+  EXPECT_EQ(actual.arm64->spsr, expected.uc_mcontext.pstate);
 
   auto test_context = reinterpret_cast<const TestCoprocessorContext*>(
       expected.uc_mcontext.__reserved);
@@ -263,6 +267,36 @@ void ExpectContext(const CPUContext& actual, const NativeCPUContext& expected) {
                    sizeof(actual.arm64->fpsimd)),
             0);
 }
+#elif defined(ARCH_CPU_MIPS_FAMILY)
+using NativeCPUContext = ucontext_t;
+
+void InitializeContext(NativeCPUContext* context) {
+  for (size_t reg = 0; reg < base::size(context->uc_mcontext.gregs); ++reg) {
+    context->uc_mcontext.gregs[reg] = reg;
+  }
+  memset(&context->uc_mcontext.fpregs, 44, sizeof(context->uc_mcontext.fpregs));
+}
+
+void ExpectContext(const CPUContext& actual, const NativeCPUContext& expected) {
+#if defined(ARCH_CPU_MIPSEL)
+  EXPECT_EQ(actual.architecture, kCPUArchitectureMIPSEL);
+#define CPU_ARCH_NAME mipsel
+#elif defined(ARCH_CPU_MIPS64EL)
+  EXPECT_EQ(actual.architecture, kCPUArchitectureMIPS64EL);
+#define CPU_ARCH_NAME mips64
+#endif
+
+  for (size_t reg = 0; reg < base::size(expected.uc_mcontext.gregs); ++reg) {
+    EXPECT_EQ(actual.CPU_ARCH_NAME->regs[reg], expected.uc_mcontext.gregs[reg]);
+  }
+
+  EXPECT_EQ(memcmp(&actual.CPU_ARCH_NAME->fpregs,
+                   &expected.uc_mcontext.fpregs,
+                   sizeof(actual.CPU_ARCH_NAME->fpregs)),
+            0);
+#undef CPU_ARCH_NAME
+}
+
 #else
 #error Port.
 #endif
@@ -271,7 +305,7 @@ TEST(ExceptionSnapshotLinux, SelfBasic) {
   FakePtraceConnection connection;
   ASSERT_TRUE(connection.Initialize(getpid()));
 
-  ProcessReader process_reader;
+  ProcessReaderLinux process_reader;
   ASSERT_TRUE(process_reader.Initialize(&connection));
 
   siginfo_t siginfo;
@@ -348,7 +382,7 @@ class RaiseTest {
     FakePtraceConnection connection;
     ASSERT_TRUE(connection.Initialize(getpid()));
 
-    ProcessReader process_reader;
+    ProcessReaderLinux process_reader;
     ASSERT_TRUE(process_reader.Initialize(&connection));
 
     internal::ExceptionSnapshotLinux exception;
@@ -411,7 +445,7 @@ class TimerTest {
     FakePtraceConnection connection;
     ASSERT_TRUE(connection.Initialize(getpid()));
 
-    ProcessReader process_reader;
+    ProcessReaderLinux process_reader;
     ASSERT_TRUE(process_reader.Initialize(&connection));
 
     internal::ExceptionSnapshotLinux exception;

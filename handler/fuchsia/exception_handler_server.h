@@ -15,6 +15,9 @@
 #ifndef CRASHPAD_HANDLER_FUCHSIA_EXCEPTION_HANDLER_SERVER_H_
 #define CRASHPAD_HANDLER_FUCHSIA_EXCEPTION_HANDLER_SERVER_H_
 
+#include <lib/zx/channel.h>
+#include <lib/zx/job.h>
+
 #include "base/macros.h"
 
 namespace crashpad {
@@ -22,11 +25,17 @@ namespace crashpad {
 class CrashReportExceptionHandler;
 
 //! \brief Runs the main exception-handling server in Crashpad's handler
-//!     process. This class is not yet implemented.
+//!     process.
 class ExceptionHandlerServer {
  public:
   //! \brief Constructs an ExceptionHandlerServer object.
-  ExceptionHandlerServer();
+  //!
+  //! \param[in] root_job The root of the tree of processes that will be handled
+  //!     by this server. It is assumed that \a exception_channel is the
+  //      exception channel of this job.
+  //! \param[in] exception_channel The exception channel that this server will
+  //!     monitor.
+  ExceptionHandlerServer(zx::job root_job, zx::channel exception_channel);
   ~ExceptionHandlerServer();
 
   //! \brief Runs the exception-handling server.
@@ -36,6 +45,9 @@ class ExceptionHandlerServer {
   void Run(CrashReportExceptionHandler* handler);
 
  private:
+  zx::job root_job_;
+  zx::channel exception_channel_;
+
   DISALLOW_COPY_AND_ASSIGN(ExceptionHandlerServer);
 };
 

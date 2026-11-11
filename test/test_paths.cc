@@ -44,7 +44,7 @@ bool IsTestDataRoot(const base::FilePath& candidate) {
 
 base::FilePath TestDataRootInternal() {
 #if defined(OS_FUCHSIA)
-  base::FilePath asset_path("/pkg/assets");
+  base::FilePath asset_path("/pkg/data");
   if (!IsTestDataRoot(asset_path)) {
     LOG(WARNING) << "Test data root seems invalid, continuing anyway";
   }
@@ -121,12 +121,19 @@ base::FilePath Output32BitDirectory() {
 base::FilePath TestPaths::Executable() {
   base::FilePath executable_path;
   CHECK(Paths::Executable(&executable_path));
+#if defined(CRASHPAD_IS_IN_FUCHSIA)
+  executable_path = base::FilePath("/pkg/bin/app");
+#endif
   return executable_path;
 }
 
 // static
 base::FilePath TestPaths::ExpectedExecutableBasename(
     const base::FilePath::StringType& name) {
+#if defined(OS_FUCHSIA)
+  // Apps in Fuchsia packages are always named "app".
+  return base::FilePath("app");
+#else  // OS_FUCHSIA
 #if defined(CRASHPAD_IS_IN_CHROMIUM)
   base::FilePath::StringType executable_name(
       FILE_PATH_LITERAL("crashpad_tests"));
@@ -139,6 +146,7 @@ base::FilePath TestPaths::ExpectedExecutableBasename(
 #endif  // OS_WIN
 
   return base::FilePath(executable_name);
+#endif  // OS_FUCHSIA
 }
 
 // static
@@ -195,8 +203,19 @@ base::FilePath TestPaths::BuildArtifact(
 #endif  // OS_WIN
 
 #if defined(OS_FUCHSIA)
-      directory = base::FilePath(FILE_PATH_LITERAL("/pkg/lib"));
+      // TODO(scottmg): .so files are currently deployed into /boot/lib, where
+      // they'll be found (without a path) by the loader. Application packaging
+      // infrastructure is in progress, so this will likely change again in the
+      // future.
+      directory = base::FilePath();
 #endif
+      break;
+
+    case FileType::kCertificate:
+#if defined(CRASHPAD_IS_IN_FUCHSIA)
+      directory = base::FilePath(FILE_PATH_LITERAL("/pkg/data"));
+#endif
+      extension = FILE_PATH_LITERAL(".pem");
       break;
   }
 

@@ -15,21 +15,25 @@
 #include "handler/linux/exception_handler_server.h"
 
 #include <errno.h>
-#include <sys/capability.h>
+#include <linux/capability.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <utility>
 
+#include "base/compiler_specific.h"
 #include "base/logging.h"
 #include "base/posix/eintr_wrapper.h"
 #include "base/strings/string_number_conversions.h"
 #include "build/build_config.h"
 #include "util/file/file_io.h"
 #include "util/file/filesystem.h"
+#include "util/linux/proc_task_reader.h"
+#include "util/linux/socket.h"
 #include "util/misc/as_underlying_type.h"
 
 namespace crashpad {
@@ -94,7 +98,7 @@ bool HaveCapSysPtrace() {
 
   cap_header.pid = getpid();
 
-  if (capget(&cap_header, &cap_data) != 0) {
+  if (syscall(SYS_capget, &cap_header, &cap_data) != 0) {
     PLOG(ERROR) << "capget";
     return false;
   }
@@ -108,13 +112,47 @@ bool HaveCapSysPtrace() {
   return (cap_data.effective & (1 << CAP_SYS_PTRACE)) != 0;
 }
 
-bool SendMessageToClient(int client_sock, ServerToClientMessage::Type type) {
-  ServerToClientMessage message = {};
+bool SendMessageToClient(
+    int client_sock,
+    ExceptionHandlerProtocol::ServerToClientMessage::Type type) {
+  ExceptionHandlerProtocol::ServerToClientMessage message = {};
   message.type = type;
-  if (type == ServerToClientMessage::kTypeSetPtracer) {
+  if (type ==
+      ExceptionHandlerProtocol::ServerToClientMessage::kTypeSetPtracer) {
     message.pid = getpid();
   }
   return LoggingWriteFile(client_sock, &message, sizeof(message));
+}
+
+int tgkill(pid_t pid, pid_t tid, int signo) {
+  return syscall(SYS_tgkill, pid, tid, signo);
+}
+
+void SendSIGCONT(pid_t pid, pid_t tid) {
+  if (tid > 0) {
+    if (tgkill(pid, tid, ExceptionHandlerProtocol::kDumpDoneSignal) != 0) {
+      PLOG(ERROR) << "tgkill";
+    }
+    return;
+  }
+
+  std::vector<pid_t> threads;
+  if (!ReadThreadIDs(pid, &threads)) {
+    return;
+  }
+  for (const auto& thread : threads) {
+    if (tgkill(pid, thread, ExceptionHandlerProtocol::kDumpDoneSignal) != 0) {
+      PLOG(ERROR) << "tgkill";
+    }
+  }
+}
+
+bool SendCredentials(int client_sock) {
+  ExceptionHandlerProtocol::ServerToClientMessage message = {};
+  message.type =
+      ExceptionHandlerProtocol::ServerToClientMessage::kTypeCredentials;
+  return UnixCredentialSocket::SendMsg(
+             client_sock, &message, sizeof(message)) == 0;
 }
 
 class PtraceStrategyDeciderImpl : public PtraceStrategyDecider {
@@ -122,19 +160,32 @@ class PtraceStrategyDeciderImpl : public PtraceStrategyDecider {
   PtraceStrategyDeciderImpl() : PtraceStrategyDecider() {}
   ~PtraceStrategyDeciderImpl() = default;
 
-  Strategy ChooseStrategy(int sock, const ucred& client_credentials) override {
+  Strategy ChooseStrategy(int sock,
+                          bool multiple_clients,
+                          const ucred& client_credentials) override {
+    if (client_credentials.pid <= 0) {
+      LOG(ERROR) << "invalid credentials";
+      return Strategy::kNoPtrace;
+    }
+
     switch (GetPtraceScope()) {
       case PtraceScope::kClassic:
-        return getuid() == client_credentials.uid ? Strategy::kDirectPtrace
-                                                  : Strategy::kForkBroker;
+        if (getuid() == client_credentials.uid || HaveCapSysPtrace()) {
+          return Strategy::kDirectPtrace;
+        }
+        return multiple_clients ? Strategy::kNoPtrace : TryForkingBroker(sock);
 
       case PtraceScope::kRestricted:
+        if (multiple_clients) {
+          return Strategy::kDirectPtrace;
+        }
         if (!SendMessageToClient(sock,
-                                 ServerToClientMessage::kTypeSetPtracer)) {
+                                 ExceptionHandlerProtocol::
+                                     ServerToClientMessage::kTypeSetPtracer)) {
           return Strategy::kError;
         }
 
-        Errno status;
+        ExceptionHandlerProtocol::Errno status;
         if (!LoggingReadFileExactly(sock, &status, sizeof(status))) {
           return Strategy::kError;
         }
@@ -142,7 +193,7 @@ class PtraceStrategyDeciderImpl : public PtraceStrategyDecider {
         if (status != 0) {
           errno = status;
           PLOG(ERROR) << "Handler Client SetPtracer";
-          return Strategy::kForkBroker;
+          return TryForkingBroker(sock);
         }
         return Strategy::kDirectPtrace;
 
@@ -150,7 +201,7 @@ class PtraceStrategyDeciderImpl : public PtraceStrategyDecider {
         if (HaveCapSysPtrace()) {
           return Strategy::kDirectPtrace;
         }
-      // fallthrough
+        FALLTHROUGH;
       case PtraceScope::kNoAttach:
         LOG(WARNING) << "no ptrace";
         return Strategy::kNoPtrace;
@@ -161,16 +212,32 @@ class PtraceStrategyDeciderImpl : public PtraceStrategyDecider {
     }
 
     DCHECK(false);
+    return Strategy::kError;
+  }
+
+ private:
+  static Strategy TryForkingBroker(int client_sock) {
+    if (!SendMessageToClient(
+            client_sock,
+            ExceptionHandlerProtocol::ServerToClientMessage::kTypeForkBroker)) {
+      return Strategy::kError;
+    }
+
+    ExceptionHandlerProtocol::Errno status;
+    if (!LoggingReadFileExactly(client_sock, &status, sizeof(status))) {
+      return Strategy::kError;
+    }
+
+    if (status != 0) {
+      errno = status;
+      PLOG(ERROR) << "Handler Client ForkBroker";
+      return Strategy::kNoPtrace;
+    }
+    return Strategy::kUseBroker;
   }
 };
 
 }  // namespace
-
-struct ExceptionHandlerServer::Event {
-  enum class Type { kShutdown, kClientMessage } type;
-
-  ScopedFileHandle fd;
-};
 
 ExceptionHandlerServer::ExceptionHandlerServer()
     : clients_(),
@@ -187,7 +254,8 @@ void ExceptionHandlerServer::SetPtraceStrategyDecider(
   strategy_decider_ = std::move(decider);
 }
 
-bool ExceptionHandlerServer::InitializeWithClient(ScopedFileHandle sock) {
+bool ExceptionHandlerServer::InitializeWithClient(ScopedFileHandle sock,
+                                                  bool multiple_clients) {
   INITIALIZATION_STATE_SET_INITIALIZING(initialized_);
 
   pollfd_.reset(epoll_create1(EPOLL_CLOEXEC));
@@ -215,7 +283,9 @@ bool ExceptionHandlerServer::InitializeWithClient(ScopedFileHandle sock) {
     return false;
   }
 
-  if (!InstallClientSocket(std::move(sock))) {
+  if (!InstallClientSocket(std::move(sock),
+                           multiple_clients ? Event::Type::kSharedSocketMessage
+                                            : Event::Type::kClientMessage)) {
     return false;
   }
 
@@ -257,8 +327,8 @@ void ExceptionHandlerServer::Stop() {
 }
 
 void ExceptionHandlerServer::HandleEvent(Event* event, uint32_t event_type) {
-  DCHECK_EQ(AsUnderlyingType(event->type),
-            AsUnderlyingType(Event::Type::kClientMessage));
+  DCHECK_NE(AsUnderlyingType(event->type),
+            AsUnderlyingType(Event::Type::kShutdown));
 
   if (event_type & EPOLLERR) {
     LogSocketError(event->fd.get());
@@ -282,16 +352,30 @@ void ExceptionHandlerServer::HandleEvent(Event* event, uint32_t event_type) {
   return;
 }
 
-bool ExceptionHandlerServer::InstallClientSocket(ScopedFileHandle socket) {
-  int optval = 1;
+bool ExceptionHandlerServer::InstallClientSocket(ScopedFileHandle socket,
+                                                 Event::Type type) {
+  // The handler may not have permission to set SO_PASSCRED on the socket, but
+  // it doesn't need to if the client has already set it.
+  // https://bugs.chromium.org/p/crashpad/issues/detail?id=252
+  int optval;
   socklen_t optlen = sizeof(optval);
-  if (setsockopt(socket.get(), SOL_SOCKET, SO_PASSCRED, &optval, optlen) != 0) {
-    PLOG(ERROR) << "setsockopt";
+  if (getsockopt(socket.get(), SOL_SOCKET, SO_PASSCRED, &optval, &optlen) !=
+      0) {
+    PLOG(ERROR) << "getsockopt";
     return false;
+  }
+  if (!optval) {
+    optval = 1;
+    optlen = sizeof(optval);
+    if (setsockopt(socket.get(), SOL_SOCKET, SO_PASSCRED, &optval, optlen) !=
+        0) {
+      PLOG(ERROR) << "setsockopt";
+      return false;
+    }
   }
 
   auto event = std::make_unique<Event>();
-  event->type = Event::Type::kClientMessage;
+  event->type = type;
   event->fd.reset(socket.release());
 
   Event* eventp = event.get();
@@ -331,53 +415,24 @@ bool ExceptionHandlerServer::UninstallClientSocket(Event* event) {
 }
 
 bool ExceptionHandlerServer::ReceiveClientMessage(Event* event) {
-  ClientToServerMessage message;
-  iovec iov;
-  iov.iov_base = &message;
-  iov.iov_len = sizeof(message);
-
-  msghdr msg;
-  msg.msg_name = nullptr;
-  msg.msg_namelen = 0;
-  msg.msg_iov = &iov;
-  msg.msg_iovlen = 1;
-
-  char cmsg_buf[CMSG_SPACE(sizeof(ucred))];
-  msg.msg_control = cmsg_buf;
-  msg.msg_controllen = sizeof(cmsg_buf);
-  msg.msg_flags = 0;
-
-  int res = recvmsg(event->fd.get(), &msg, 0);
-  if (res < 0) {
-    PLOG(ERROR) << "recvmsg";
-    return false;
-  }
-  if (res == 0) {
-    // The client had an orderly shutdown.
+  ExceptionHandlerProtocol::ClientToServerMessage message;
+  ucred creds;
+  if (!UnixCredentialSocket::RecvMsg(
+          event->fd.get(), &message, sizeof(message), &creds)) {
     return false;
   }
 
-  if (msg.msg_name != nullptr || msg.msg_namelen != 0) {
-    LOG(ERROR) << "unexpected msg name";
-    return false;
-  }
+  switch (message.type) {
+    case ExceptionHandlerProtocol::ClientToServerMessage::kTypeCheckCredentials:
+      return SendCredentials(event->fd.get());
 
-  if (msg.msg_iovlen != 1) {
-    LOG(ERROR) << "unexpected iovlen";
-    return false;
-  }
-
-  if (msg.msg_iov[0].iov_len != sizeof(ClientToServerMessage)) {
-    LOG(ERROR) << "unexpected message size " << msg.msg_iov[0].iov_len;
-    return false;
-  }
-  auto client_msg =
-      reinterpret_cast<ClientToServerMessage*>(msg.msg_iov[0].iov_base);
-
-  switch (client_msg->type) {
-    case ClientToServerMessage::kCrashDumpRequest:
+    case ExceptionHandlerProtocol::ClientToServerMessage::kTypeCrashDumpRequest:
       return HandleCrashDumpRequest(
-          msg, client_msg->client_info, event->fd.get());
+          creds,
+          message.client_info,
+          message.requesting_thread_stack_address,
+          event->fd.get(),
+          event->type == Event::Type::kSharedSocketMessage);
   }
 
   DCHECK(false);
@@ -386,61 +441,54 @@ bool ExceptionHandlerServer::ReceiveClientMessage(Event* event) {
 }
 
 bool ExceptionHandlerServer::HandleCrashDumpRequest(
-    const msghdr& msg,
-    const ClientInformation& client_info,
-    int client_sock) {
-  cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
-  if (cmsg == nullptr) {
-    LOG(ERROR) << "missing credentials";
-    return false;
-  }
+    const ucred& creds,
+    const ExceptionHandlerProtocol::ClientInformation& client_info,
+    VMAddress requesting_thread_stack_address,
+    int client_sock,
+    bool multiple_clients) {
+  pid_t client_process_id = creds.pid;
+  pid_t requesting_thread_id = -1;
 
-  if (cmsg->cmsg_level != SOL_SOCKET) {
-    LOG(ERROR) << "unexpected cmsg_level " << cmsg->cmsg_level;
-    return false;
-  }
-
-  if (cmsg->cmsg_type != SCM_CREDENTIALS) {
-    LOG(ERROR) << "unexpected cmsg_type " << cmsg->cmsg_type;
-    return false;
-  }
-
-  if (cmsg->cmsg_len != CMSG_LEN(sizeof(ucred))) {
-    LOG(ERROR) << "unexpected cmsg_len " << cmsg->cmsg_len;
-    return false;
-  }
-
-  ucred* client_credentials = reinterpret_cast<ucred*>(CMSG_DATA(cmsg));
-  pid_t client_process_id = client_credentials->pid;
-
-  switch (strategy_decider_->ChooseStrategy(client_sock, *client_credentials)) {
+  switch (
+      strategy_decider_->ChooseStrategy(client_sock, multiple_clients, creds)) {
     case PtraceStrategyDecider::Strategy::kError:
+      if (multiple_clients) {
+        SendSIGCONT(client_process_id, requesting_thread_id);
+      }
       return false;
 
     case PtraceStrategyDecider::Strategy::kNoPtrace:
-      return SendMessageToClient(client_sock,
-                                 ServerToClientMessage::kTypeCrashDumpFailed);
-
-    case PtraceStrategyDecider::Strategy::kDirectPtrace:
-      delegate_->HandleException(client_process_id,
-                                 client_info.exception_information_address);
-      break;
-
-    case PtraceStrategyDecider::Strategy::kForkBroker:
-      if (!SendMessageToClient(client_sock,
-                               ServerToClientMessage::kTypeForkBroker)) {
-        return false;
+      if (multiple_clients) {
+        SendSIGCONT(client_process_id, requesting_thread_id);
+        return true;
       }
+      return SendMessageToClient(
+          client_sock,
+          ExceptionHandlerProtocol::ServerToClientMessage::
+              kTypeCrashDumpFailed);
 
+    case PtraceStrategyDecider::Strategy::kDirectPtrace: {
+      delegate_->HandleException(client_process_id,
+                                 client_info,
+                                 requesting_thread_stack_address,
+                                 &requesting_thread_id);
+      if (multiple_clients) {
+        SendSIGCONT(client_process_id, requesting_thread_id);
+        return true;
+      }
+      break;
+    }
+
+    case PtraceStrategyDecider::Strategy::kUseBroker:
+      DCHECK(!multiple_clients);
       delegate_->HandleExceptionWithBroker(
-          client_process_id,
-          client_info.exception_information_address,
-          client_sock);
+          client_process_id, client_info, client_sock);
       break;
   }
 
-  return SendMessageToClient(client_sock,
-                             ServerToClientMessage::kTypeCrashDumpComplete);
+  return SendMessageToClient(
+      client_sock,
+      ExceptionHandlerProtocol::ServerToClientMessage::kTypeCrashDumpComplete);
 }
 
 }  // namespace crashpad

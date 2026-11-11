@@ -57,6 +57,14 @@ void Multiprocess::Run() {
   CloseHandle(info_->process_info.hProcess);
 }
 
+void Multiprocess::SetExpectedChildTermination(TerminationReason reason,
+                                               ReturnCodeType code) {
+  EXPECT_EQ(info_, nullptr)
+      << "SetExpectedChildTermination() must be called before Run()";
+  reason_ = reason;
+  code_ = code;
+}
+
 Multiprocess::~Multiprocess() {
   delete info_;
 }
@@ -160,6 +168,10 @@ void MultiprocessExec::MultiprocessChild() {
                        nullptr,
                        &startup_info,
                        &info()->process_info));
+}
+
+ProcessType MultiprocessExec::ChildProcess() {
+  return info()->process_info.hProcess;
 }
 
 }  // namespace test
